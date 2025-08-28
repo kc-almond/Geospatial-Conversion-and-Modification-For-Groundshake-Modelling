@@ -3,22 +3,28 @@ Point to Raster Conversion Tool with GUI
 Converts point shapefiles to raster datasets for PGA, Richter, Wald, and SA values
 Uses GeoPandas, Rasterio, and SciPy
 
+pip install geopandas pandas rasterio shapely pyproj scipy pyogrio
+
+
 Notes when processing:
 - Humihingal na siya pag 5m yung cellsize, 5m cellsize = 25-30gb RAM Usage (most stable)
+
+Updates
+28/08/2025
+- Updated transform method, fixing pixel alignment for proper reading in contribution analysis of the GroundShake OQ Tool
 """
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 import os
 import threading
-import sys
 from pathlib import Path
-import pandas as pd
 import numpy as np
 import warnings
 from rasterio.mask import mask
 import time
 from datetime import datetime
+from datetime import timedelta
 
 warnings.filterwarnings('ignore')
 
@@ -106,6 +112,9 @@ class PointToRasterGUI:
             messagebox.showerror(
                 "Required Libraries Missing",
                 f"The following libraries are required but not installed:\n{missing_str}\n\n"
+                #"Please install them using:\n"
+                #"pip install geopandas rasterio scipy shapely pyproj\n\n"
+                #"Note: GeoPandas installation may require additional system dependencies."
             )
 
     def setup_ui(self):
@@ -211,6 +220,8 @@ class PointToRasterGUI:
             'EPSG:3125 - PRS92 / Philippines Zone III'
         )
         crs_combo.grid(row=2, column=1, sticky=tk.W, pady=(5, 0))
+        ttk.Label(crs_frame, text="Note: Use Meters in cell size value when changing CRS").grid(
+            row=6, column=1, columnspan=1, sticky=tk.W, padx=(0, 0), pady=(0, 0))
         # Bind combobox selection to update CRS entry
         def on_crs_select(event):
             selected = crs_combo.get()
@@ -219,6 +230,7 @@ class PointToRasterGUI:
                 self.output_crs.set(epsg_code)
                 self.use_input_crs.set(False)
         crs_combo.bind('<<ComboboxSelected>>', on_crs_select)
+
 
         # Parameters section
         params_frame = ttk.LabelFrame(main_frame, text="Value Fields & Cell Sizes", padding="10")
@@ -278,7 +290,7 @@ class PointToRasterGUI:
         clip_frame.grid(row=7, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=(0, 20))
         clip_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(clip_frame, text="Clipping Shapefile:").grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
+        ttk.Label(clip_frame, text="Boundary:").grid(row=0, column=0, sticky=tk.W, padx=(0, 5))
 
         # Container frame inside clip_frame
         clip_entry_frame = ttk.Frame(clip_frame)
@@ -442,22 +454,25 @@ class PointToRasterGUI:
         except Exception as e:
             return False, str(e)
 
+    @staticmethod
+    def snap_transform(transform, res):
+        """Adjust the transform so the origin is snapped to the resolution grid."""
+        import math
+        xres, yres = res
+        xoff = math.floor(transform.c / xres) * xres
+        yoff = math.ceil(transform.f / yres) * yres  # ceil since y decreases downward
+        return rasterio.Affine(xres, 0, xoff, 0, -yres, yoff)
+
     def create_raster_from_points(self, gdf, value_field, cell_size, output_path):
         """Create raster from point data using interpolation"""
         try:
             # Handle CRS transformation
             original_crs = gdf.crs
-
             if not self.use_input_crs.get():
-                # User wants custom CRS
-                try:
-                    target_crs = self.output_crs.get().strip()
-                    if target_crs and target_crs != str(original_crs):
-                        self.log_message(f"    Transforming from {original_crs} to {target_crs}")
-                        gdf = gdf.to_crs(target_crs)
-                except Exception as e:
-                    self.log_message(f"    Warning: CRS transformation failed - {e}")
-                    self.log_message(f"    Using original CRS: {original_crs}")
+                target_crs = self.output_crs.get().strip()
+                if target_crs and target_crs != str(original_crs):
+                    self.log_message(f"    Transforming from {original_crs} to {target_crs}")
+                    gdf = gdf.to_crs(target_crs)
 
             # Get bounds
             bounds = gdf.total_bounds
@@ -468,98 +483,86 @@ class PointToRasterGUI:
 
             # Create coordinate arrays
             x = np.linspace(bounds[0], bounds[2], width)
-            y = np.linspace(bounds[3], bounds[1], height)  # reverse Y to go top-down
+            y = np.linspace(bounds[3], bounds[1], height)
             xx, yy = np.meshgrid(x, y)
 
-            # Extract point coordinates and values
+            # Extract point coords and values
             points = np.column_stack([gdf.geometry.x, gdf.geometry.y])
             values = gdf[value_field].values
-
-            # Remove NaN values
             valid_mask = ~np.isnan(values)
-            points = points[valid_mask]
-            values = values[valid_mask]
-
+            points, values = points[valid_mask], values[valid_mask]
             if len(points) == 0:
-                raise ValueError(f"No valid data points found for field {value_field}")
+                raise ValueError(f"No valid data points for field {value_field}")
 
-            # Interpolate values to grid
+            # Interpolate
             grid_points = np.column_stack([xx.ravel(), yy.ravel()])
-
             interp_method = self.interpolation_method.get()
             if interp_method == "bilinear":
                 interp_method = "linear"
 
             if interp_method == 'nearest':
-                # Use nearest neighbor interpolation
+                from scipy.spatial import cKDTree
                 tree = cKDTree(points)
-                distances, indices = tree.query(grid_points)
+                _, indices = tree.query(grid_points)
                 grid_values = values[indices]
             else:
-                # Use scipy griddata for linear/cubic interpolation
+                from scipy.interpolate import griddata
                 grid_values = griddata(points, values, grid_points,
                                        method=interp_method,
                                        fill_value=np.nan)
 
-            # Reshape to grid
             raster_data = grid_values.reshape(height, width)
 
-            # Create transform
+            # Original transform
             transform = from_bounds(bounds[0], bounds[1], bounds[2], bounds[3],
                                     width, height)
 
-            # Write raster
+            # Snap to aligned transform
+            new_transform = self.snap_transform(transform, (cell_size, cell_size))
+
+            # Write raster as float64
             with rasterio.open(
-                    output_path,
-                    'w',
+                    output_path, 'w',
                     driver='GTiff',
                     height=height,
                     width=width,
                     count=1,
-                    dtype=rasterio.float32,
+                    dtype="float64",
                     crs=gdf.crs,
-                    transform=transform,
+                    transform=new_transform,
                     compress='lzw'
             ) as dst:
-                dst.write(raster_data.astype(rasterio.float32), 1)
+                dst.write(raster_data.astype(np.float64), 1)
 
-            # Apply clipping if shapefile is specified
+            # Optional clipping
             if self.clip_shapefile_path.get():
                 try:
                     clip_gdf = gpd.read_file(self.clip_shapefile_path.get(), engine="pyogrio")
-
-                    # Ensure the clipping shapefile has the same CRS as the raster
                     if clip_gdf.crs != gdf.crs:
                         clip_gdf = clip_gdf.to_crs(gdf.crs)
 
                     with rasterio.open(output_path) as src:
                         out_image, out_transform = mask(
-                            src,
-                            clip_gdf.geometry,
-                            crop=True,
-                            nodata=np.nan
+                            src, clip_gdf.geometry, crop=True, nodata=np.nan
                         )
                         out_meta = src.meta.copy()
                         out_meta.update({
                             "height": out_image.shape[1],
                             "width": out_image.shape[2],
                             "transform": out_transform,
-                            "nodata": np.nan
+                            "nodata": np.nan,
+                            "dtype": "float64"
                         })
-
-                    # Overwrite original with clipped version
                     with rasterio.open(output_path, 'w', **out_meta) as dst:
-                        dst.write(out_image)
-
+                        dst.write(out_image.astype(np.float64))
                     self.log_message(f"      Clipped raster using: {os.path.basename(self.clip_shapefile_path.get())}")
-
                 except Exception as e:
                     self.log_message(f"      Warning: Clipping failed - {e}")
 
             return True
-
         except Exception as e:
             raise Exception(f"Error creating raster for {value_field}: {str(e)}")
+
 
     def start_processing(self):
         """Start the processing in a separate thread"""
@@ -654,8 +657,20 @@ class PointToRasterGUI:
                     self.log_message(f"  Error processing {os.path.basename(shapefile)}: {str(e)}")
 
             elapsed = time.time() - self.start_time
-            self.log_message(f"\n{self.timestamp()} Processing completed in {elapsed:.2f} seconds!")
+            formatted_time = str(timedelta(seconds=int(elapsed)))
+            self.log_message(f"\n{self.timestamp()} ✅ Processing completed in {formatted_time} (hh:mm:ss)")
             self.log_message(f"Output saved to: {self.output_folder.get()}")
+
+            # Save log to file after processing
+            log_content = self.log_text.get("1.0", tk.END)
+            log_path = os.path.join(self.output_folder.get(), "processinglog.txt")
+
+            try:
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.write(log_content)
+                self.log_message(f"\n{self.timestamp()} Log saved to: {log_path}")
+            except Exception as e:
+                self.log_message(f"\n{self.timestamp()} Failed to save log: {e}")
 
             messagebox.showinfo("Success",
                                 f"Processing completed successfully!\nOutput saved to: {self.output_folder.get()}")
@@ -679,7 +694,7 @@ def main():
 
     # Set window size and center it
     width = 650
-    height = 850
+    height = 900
     root.geometry(f"{width}x{height}")
 
     # Center the window
